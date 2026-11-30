@@ -348,7 +348,10 @@ const pdfTabs: RibbonTab[] = [
         large(c("pdfShowBoxes", "Mostra oggetti", "BoxSelect", { toggle: true, tip: "Mostra il contorno di tutti gli oggetti della pagina" })),
         large(c("pdfGroupLines", "Testo per righe", "TextAlignStart", { toggle: true, tip: "Il testo vicino sulla stessa riga si seleziona insieme" })),
       ),
-      group("Testo", large(c("pdfExtractText", "Estrai testo", "FileText", { tip: "Apri il testo del PDF come documento da modificare" }))),
+      group("Testo",
+        large(c("pdfAddText", "Aggiungi testo", "TextCursorInput", { toggle: true, tip: "Fai clic sulla pagina per inserire del testo" })),
+        large(c("pdfExtractText", "Estrai testo", "FileText", { tip: "Apri il testo del PDF come documento da modificare" })),
+      ),
     ],
   },
   {

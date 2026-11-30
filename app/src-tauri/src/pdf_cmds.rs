@@ -136,6 +136,28 @@ pub fn pdfedit_apply(state: State<'_, PdfState>, id: u32, page: u32, ids: Vec<us
     Ok(ApplyOut { new_ids, objects })
 }
 
+#[tauri::command]
+pub fn pdfedit_add_text(
+    state: State<'_, PdfState>,
+    id: u32,
+    page: u32,
+    text: String,
+    u: f64,
+    v: f64,
+    size: f64,
+    color: [f64; 3],
+    replace_ids: Option<Vec<usize>>,
+) -> Result<ApplyOut, String> {
+    if !u.is_finite() || !v.is_finite() || !size.is_finite() || color.iter().any(|c| !c.is_finite()) {
+        return Err("Parametri non validi".into());
+    }
+    let mut map = lock(&state)?;
+    let s = session(&mut map, id)?;
+    let new_ids = s.add_text(page, replace_ids.as_deref().unwrap_or(&[]), &text, u, v, size, color)?;
+    let objects = s.objects(page)?.iter().map(ObjOut::from).collect();
+    Ok(ApplyOut { new_ids, objects })
+}
+
 #[derive(Serialize)]
 pub struct UndoOut {
     /// Pagina da ridisegnare.

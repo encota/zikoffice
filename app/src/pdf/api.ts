@@ -30,6 +30,10 @@ export const pdfDeleteObjects = (id: number, page: number, ids: number[]) =>
   call<ApplyResult>("pdfedit_apply", { id, page, ids, action: { kind: "delete", matrix: null } });
 export const pdfTransformObjects = (id: number, page: number, ids: number[], matrix: number[]) =>
   call<ApplyResult>("pdfedit_apply", { id, page, ids, action: { kind: "transform", matrix } });
+export const pdfAddText = (
+  id: number, page: number, text: string, u: number, v: number, size: number, color: [number, number, number],
+  replaceIds?: number[],
+) => call<ApplyResult>("pdfedit_add_text", { id, page, text, u, v, size, color, replaceIds: replaceIds?.length ? replaceIds : null });
 export const pdfUndo = (id: number) => call<UndoOut | null>("pdfedit_undo", { id });
 export const pdfRedo = (id: number) => call<UndoOut | null>("pdfedit_redo", { id });
 export const pdfRotatePage = (id: number, page: number, delta: number) => call<PdfPage[]>("pdfedit_rotate_page", { id, page, delta });

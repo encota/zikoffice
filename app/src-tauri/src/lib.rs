@@ -103,6 +103,7 @@ pub fn run() {
             pdf_cmds::pdfedit_close,
             pdf_cmds::pdfedit_objects,
             pdf_cmds::pdfedit_apply,
+            pdf_cmds::pdfedit_add_text,
             pdf_cmds::pdfedit_undo,
             pdf_cmds::pdfedit_redo,
             pdf_cmds::pdfedit_rotate_page,

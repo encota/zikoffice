@@ -1015,16 +1015,10 @@ impl Session {
         Ok(out)
     }
 
-    // ---------- strato di testo invisibile (OCR) ----------
+    // ---------- inserimento testo e strato OCR ----------
 
-    /// Aggiunge una parola riconosciuta come testo invisibile.
-    pub fn add_text_layer(&mut self, page: u32, words: &[OcrWord], scale: f64) -> Result<usize, String> {
-        let pid = self.page_id(page)?;
-        let (bbox, rotate) = page_geometry(&self.doc, pid);
-        let old = page_ops(&self.doc, pid)?;
-        // Il contenuto esistente viene racchiuso in `q … Q`: molti programmi (Chrome, per esempio) iniziano la pagina con
-        // un `cm` di scala fuori da ogni `q`, e lo strato di testo deve invece partire dallo spazio standard della pagina.
-        // Eventuali `q` rimasti aperti si chiudono; i `Q` in eccesso (che i lettori ignorano) si tolgono.
+    /// Racchiude gli operatori esistenti della pagina in `q … Q` bilanciati così il nuovo testo parte dallo spazio standard.
+    fn wrap_page_ops(old: Vec<Operation>) -> Vec<Operation> {
         let mut ops: Vec<Operation> = Vec::with_capacity(old.len() + 16);
         ops.push(Operation::new("q", vec![]));
         let mut depth = 1;
@@ -1038,40 +1032,21 @@ impl Session {
             ops.push(op);
         }
         ops.extend((0..depth).map(|_| Operation::new("Q", vec![])));
-        ops.push(Operation::new("q", vec![]));
-        ops.push(Operation::new("BT", vec![]));
-        ops.push(Operation::new("Tr", vec![Object::Integer(3)]));
-        let mut count = 0;
-        for w in words {
-            let (px, py) = (w.left, w.top + w.height * 0.8);
-            let size = (w.height / scale * 0.9).clamp(3.0, 300.0);
-            let encoded = encode_winansi(&w.text);
-            let natural: f64 = encoded.iter().map(|b| if *b >= 32 { f64::from(HELVETICA[(*b - 32) as usize]) } else { 0.0 }).sum::<f64>() / 1000.0 * size;
-            if natural <= 0.0 || w.width <= 0.0 {
-                continue;
-            }
-            let tz = (w.width / scale / natural * 100.0).clamp(5.0, 800.0);
-            // Immagine (pixel) → spazio della pagina, secondo la rotazione
-            let (u, v) = (px / scale, py / scale);
-            let (x, y, dir) = match rotate {
-                90 => (bbox[0] + v, bbox[1] + u, [0.0, 1.0, -1.0, 0.0]),
-                180 => (bbox[2] - u, bbox[1] + v, [-1.0, 0.0, 0.0, -1.0]),
-                270 => (bbox[2] - v, bbox[3] - u, [0.0, -1.0, 1.0, 0.0]),
-                _ => (bbox[0] + u, bbox[3] - v, [1.0, 0.0, 0.0, 1.0]),
-            };
-            ops.push(Operation::new("Tf", vec![Object::Name(b"FOcr".to_vec()), real(size)]));
-            ops.push(Operation::new("Tz", vec![real(tz)]));
-            ops.push(mat_operation("Tm", Mat([dir[0], dir[1], dir[2], dir[3], x, y])));
-            ops.push(Operation::new("Tj", vec![Object::String(encoded, lopdf::StringFormat::Literal)]));
-            count += 1;
-        }
-        ops.push(Operation::new("ET", vec![]));
-        ops.push(Operation::new("Q", vec![]));
-        if count == 0 {
-            return Ok(0);
-        }
+        ops
+    }
 
-        // Il carattere "Helvetica" va registrato nelle risorse della pagina (copiate, perché potrebbero essere condivise).
+    /// Converte coordinate sulla pagina visibile (u, v in punti dall'angolo in alto a sinistra) in posizione e direzione PDF.
+    fn view_to_pdf_text_pos(bbox: [f64; 4], rotate: i64, u: f64, v: f64) -> (f64, f64, [f64; 4]) {
+        match rotate {
+            90 => (bbox[0] + v, bbox[1] + u, [0.0, 1.0, -1.0, 0.0]),
+            180 => (bbox[2] - u, bbox[1] + v, [-1.0, 0.0, 0.0, -1.0]),
+            270 => (bbox[2] - v, bbox[3] - u, [0.0, -1.0, 1.0, 0.0]),
+            _ => (bbox[0] + u, bbox[3] - v, [1.0, 0.0, 0.0, 1.0]),
+        }
+    }
+
+    /// Salva il nuovo flusso della pagina assicurandosi che il font Helvetica (`FOcr`) sia registrato nelle risorse.
+    fn commit_page_with_helvetica(&mut self, pid: ObjectId, ops: Vec<Operation>) -> Result<(), String> {
         let font_id = match self.ocr_font {
             Some(id) => id,
             None => {
@@ -1098,7 +1073,91 @@ impl Session {
         let mut after = before.clone();
         after.set("Contents", Object::Reference(sid));
         after.set("Resources", Object::Dictionary(resources));
-        self.commit(pid, before, after)?;
+        self.commit(pid, before, after)
+    }
+
+    /// Aggiunge testo visibile sulla pagina alle coordinate visibili `(u, v)` in punti (angolo in alto a sinistra).
+    /// Se `replace_ids` non è vuoto, rimuove prima gli oggetti indicati nello stesso passo di modifica (annullabile in un colpo solo).
+    /// Restituisce gli `id` degli operatori di testo aggiunti.
+    pub fn add_text(&mut self, page: u32, replace_ids: &[usize], text: &str, u: f64, v: f64, size: f64, color: [f64; 3]) -> Result<Vec<usize>, String> {
+        let pid = self.page_id(page)?;
+        let (bbox, rotate) = page_geometry(&self.doc, pid);
+        let size = size.clamp(4.0, 200.0);
+        let [r, g, b] = color.map(|c| c.clamp(0.0, 1.0));
+        let old = page_ops(&self.doc, pid)?;
+        let base = if replace_ids.is_empty() {
+            old
+        } else {
+            let found = analyze(&self.doc, pid, &old);
+            rewrite(&old, &found, replace_ids, &Edit::Delete)?.0
+        };
+        let mut ops = Self::wrap_page_ops(base);
+        ops.push(Operation::new("q", vec![]));
+        ops.push(Operation::new("rg", vec![real(r), real(g), real(b)]));
+        ops.push(Operation::new("BT", vec![]));
+        ops.push(Operation::new("Tr", vec![Object::Integer(0)]));
+        ops.push(Operation::new("Tf", vec![Object::Name(b"FOcr".to_vec()), real(size)]));
+
+        let mut new_ids = Vec::new();
+        let line_height = size * 1.2;
+        for (i, line) in text.split('\n').enumerate() {
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() {
+                continue;
+            }
+            let encoded = encode_winansi(line);
+            let baseline_v = v + size * 0.85 + (i as f64) * line_height;
+            let (x, y, dir) = Self::view_to_pdf_text_pos(bbox, rotate, u, baseline_v);
+            ops.push(mat_operation("Tm", Mat([dir[0], dir[1], dir[2], dir[3], x, y])));
+            let op_id = ops.len();
+            ops.push(Operation::new("Tj", vec![Object::String(encoded, lopdf::StringFormat::Literal)]));
+            new_ids.push(op_id);
+        }
+        ops.push(Operation::new("ET", vec![]));
+        ops.push(Operation::new("Q", vec![]));
+
+        if new_ids.is_empty() {
+            return Err("Testo vuoto".into());
+        }
+        self.commit_page_with_helvetica(pid, ops)?;
+        Ok(new_ids)
+    }
+
+    /// Aggiunge una parola riconosciuta come testo invisibile.
+    pub fn add_text_layer(&mut self, page: u32, words: &[OcrWord], scale: f64) -> Result<usize, String> {
+        let pid = self.page_id(page)?;
+        let (bbox, rotate) = page_geometry(&self.doc, pid);
+        let old = page_ops(&self.doc, pid)?;
+        let mut ops = Self::wrap_page_ops(old);
+        ops.push(Operation::new("q", vec![]));
+        ops.push(Operation::new("BT", vec![]));
+        ops.push(Operation::new("Tr", vec![Object::Integer(3)]));
+        let mut count = 0;
+        for w in words {
+            let (px, py) = (w.left, w.top + w.height * 0.8);
+            let size = (w.height / scale * 0.9).clamp(3.0, 300.0);
+            let encoded = encode_winansi(&w.text);
+            let natural: f64 = encoded.iter().map(|b| if *b >= 32 { f64::from(HELVETICA[(*b - 32) as usize]) } else { 0.0 }).sum::<f64>() / 1000.0 * size;
+            if natural <= 0.0 || w.width <= 0.0 {
+                continue;
+            }
+            let tz = (w.width / scale / natural * 100.0).clamp(5.0, 800.0);
+            // Immagine (pixel) → spazio della pagina, secondo la rotazione
+            let (u, v) = (px / scale, py / scale);
+            let (x, y, dir) = Self::view_to_pdf_text_pos(bbox, rotate, u, v);
+            ops.push(Operation::new("Tf", vec![Object::Name(b"FOcr".to_vec()), real(size)]));
+            ops.push(Operation::new("Tz", vec![real(tz)]));
+            ops.push(mat_operation("Tm", Mat([dir[0], dir[1], dir[2], dir[3], x, y])));
+            ops.push(Operation::new("Tj", vec![Object::String(encoded, lopdf::StringFormat::Literal)]));
+            count += 1;
+        }
+        ops.push(Operation::new("ET", vec![]));
+        ops.push(Operation::new("Q", vec![]));
+        if count == 0 {
+            return Ok(0);
+        }
+
+        self.commit_page_with_helvetica(pid, ops)?;
         Ok(count)
     }
 }
@@ -1639,6 +1698,37 @@ mod tests {
         assert_eq!(m.get(&3).map(String::as_str), Some("A"));
         assert_eq!(m.get(&4).map(String::as_str), Some("è"));
         assert_eq!(m.get(&0x11).map(String::as_str), Some("b"));
+    }
+
+    #[test]
+    fn add_text_adds_visible_selectable_text_with_undo() {
+        let (doc, _) = sample(CONTENT);
+        let mut s = Session::new(doc, String::new());
+        let before = s.objects(0).unwrap().len();
+        let new_ids = s.add_text(0, &[], "Ciao\nMondo!", 50.0, 100.0, 14.0, [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(new_ids.len(), 2);
+
+        let objs = s.objects(0).unwrap();
+        assert_eq!(objs.len(), before + 2);
+        let added: Vec<_> = objs.iter().filter(|o| new_ids.contains(&o.id)).collect();
+        assert_eq!(added.len(), 2);
+        assert!(added.iter().all(|o| o.kind == Kind::Text));
+        assert_eq!(added[0].text.as_deref(), Some("Ciao"));
+        assert_eq!(added[1].text.as_deref(), Some("Mondo!"));
+
+        // Sostituzione in un solo passo (riscrittura del testo) e annulla in un colpo solo
+        let replaced = s.add_text(0, &[new_ids[0]], "Buongiorno", 50.0, 100.0, 14.0, [0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(replaced.len(), 1);
+        let objs2 = s.objects(0).unwrap();
+        assert_eq!(objs2.len(), before + 2);
+        assert!(objs2.iter().any(|o| o.id == replaced[0] && o.text.as_deref() == Some("Buongiorno")));
+        assert!(!objs2.iter().any(|o| o.text.as_deref() == Some("Ciao")));
+
+        // Annulla ripristina "Ciao", poi annulla ancora ripristina lo stato iniziale
+        assert!(s.undo().is_some());
+        assert!(s.objects(0).unwrap().iter().any(|o| o.text.as_deref() == Some("Ciao")));
+        assert!(s.undo().is_some());
+        assert_eq!(s.objects(0).unwrap().len(), before);
     }
 }
 

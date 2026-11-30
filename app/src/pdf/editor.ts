@@ -75,6 +75,19 @@ export class PdfEditor implements DocumentView {
   private groupLines = true;
   private canUndo = false;
   private canRedo = false;
+  private addTextMode = false;
+  private lastTextSize = 12;
+  private lastTextColor = "#000000";
+  private textDraft: {
+    page: PageView;
+    u: number;
+    v: number;
+    replaceIds: number[];
+    wrap: HTMLElement;
+    input: HTMLTextAreaElement;
+    size: HTMLSelectElement;
+    color: HTMLInputElement;
+  } | null = null;
 
   constructor(readonly sessionId: number, pages: api.PdfPage[], _state: CommandState, private host: PdfHost) {
     this.pagesEl = h("div", { class: "pdf-pages" });
@@ -102,6 +115,7 @@ export class PdfEditor implements DocumentView {
 
   /** (Ri)crea le pagine dal loro elenco: all'apertura e quando se ne cambia il numero, l'ordine o la rotazione. */
   private buildPages(pages: api.PdfPage[]): void {
+    this.closeTextDraft();
     for (const p of this.pages) {
       this.nearObs.unobserve(p.wrap);
       this.farObs.unobserve(p.wrap);
@@ -415,6 +429,17 @@ export class PdfEditor implements DocumentView {
   private bindPage(p: PageView): void {
     p.wrap.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || !p.objects) return;
+      if (this.textDraft) {
+        if (this.textDraft.input.value.trim()) void this.commitTextDraft();
+        else this.closeTextDraft();
+        return;
+      }
+      if (this.addTextMode) {
+        e.preventDefault();
+        const { u, v } = this.toPoints(p, e);
+        this.openTextDraft(p, u, v);
+        return;
+      }
       e.preventDefault();
       this.scroller.focus({ preventScroll: true });
       const { u, v } = this.toPoints(p, e);
@@ -452,6 +477,7 @@ export class PdfEditor implements DocumentView {
       const { u, v } = this.toPoints(p, e);
       const d = this.drag;
       if (!d) {
+        if (this.addTextMode) { p.wrap.style.cursor = "text"; return; }
         const o = p.objects ? this.pick(p, u, v) : null;
         const next = o ? { page: p.geo.index, id: o.ids[0] } : null;
         if (next?.id !== this.hover?.id || next?.page !== this.hover?.page) {
@@ -484,6 +510,15 @@ export class PdfEditor implements DocumentView {
     p.wrap.addEventListener("pointercancel", () => { this.drag = null; this.redrawAll(); });
     p.wrap.addEventListener("pointerleave", () => {
       if (!this.drag && this.hover) { const prev = this.hover; this.hover = null; this.drawOverlay(this.pages[prev.page]); }
+    });
+    p.wrap.addEventListener("dblclick", (e) => {
+      if (!p.objects || this.textDraft || this.addTextMode) return;
+      const { u, v } = this.toPoints(p, e);
+      const o = this.pick(p, u, v);
+      if (o && o.kind === "text" && o.text !== null) {
+        e.preventDefault();
+        this.editTextUnit(p, o);
+      }
     });
   }
 
@@ -622,9 +657,149 @@ export class PdfEditor implements DocumentView {
       case "ArrowRight": if (this.selected) { e.preventDefault(); this.nudge(step, 0); } return;
       case "ArrowUp": if (this.selected) { e.preventDefault(); this.nudge(0, -step); } return;
       case "ArrowDown": if (this.selected) { e.preventDefault(); this.nudge(0, step); } return;
-      case "Escape": this.selected = null; this.redrawAll(); this.host.selectionChanged(); return;
+      case "F2": case "Enter":
+        if (this.selected && !this.textDraft) {
+          const p = this.selectionPage();
+          const units = p?.units.filter((u) => u.kind === "text" && u.text !== null && u.ids.some((id) => this.selected!.ids.has(id))) ?? [];
+          if (units.length === 1 && p) { e.preventDefault(); this.editTextUnit(p, units[0]); return; }
+        }
+        return;
+      case "Escape":
+        if (this.textDraft) { this.closeTextDraft(); return; }
+        if (this.addTextMode) {
+          this.addTextMode = false;
+          this.updateCursors();
+          this.host.selectionChanged();
+          return;
+        }
+        this.selected = null; this.redrawAll(); this.host.selectionChanged(); return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); this.selectAll(); }
+  }
+
+  // ---------- inserimento testo ----------
+
+  private updateCursors(): void {
+    for (const p of this.pages) p.wrap.style.cursor = this.addTextMode ? "text" : "default";
+  }
+
+  private editTextUnit(p: PageView, o: Unit): void {
+    const size = Math.round(Math.max(8, Math.min(72, (o.box.y1 - o.box.y0) * 0.85)));
+    this.openTextDraft(p, o.box.x0, o.box.y0, { initialText: o.text ?? "", size, replaceIds: o.ids });
+  }
+
+  private openTextDraft(
+    p: PageView,
+    u: number,
+    v: number,
+    edit?: { initialText: string; size: number; replaceIds: number[] },
+  ): void {
+    this.closeTextDraft();
+    this.selected = null;
+    this.redrawAll();
+
+    const activeSize = edit?.size ?? this.lastTextSize;
+    const sizes = [...new Set([8, 9, 10, 11, 12, 14, 16, 18, 24, 32, 48, activeSize])].sort((a, b) => a - b);
+    const sizeSel = h("select", { class: "pdf-text-size", "aria-label": t("Dimensione carattere") },
+      ...sizes.map((pt) => {
+        const opt = h("option", { value: String(pt) }, `${pt} pt`);
+        if (pt === activeSize) opt.selected = true;
+        return opt;
+      }),
+    ) as HTMLSelectElement;
+
+    const colorInput = h("input", {
+      class: "pdf-text-color",
+      type: "color",
+      value: this.lastTextColor,
+      "aria-label": t("Colore testo"),
+    }) as HTMLInputElement;
+
+    const okBtn = h("button", { class: "pdf-text-btn ok", type: "button", title: t("Inserisci (Invio)") }, "✓");
+    const cancelBtn = h("button", { class: "pdf-text-btn cancel", type: "button", title: t("Annulla (Esc)") }, "✕");
+    const bar = h("div", { class: "pdf-text-bar" }, sizeSel, colorInput, okBtn, cancelBtn);
+
+    const input = h("textarea", {
+      class: "pdf-text-input",
+      rows: "1",
+      placeholder: t("Scrivi qui…"),
+    }) as HTMLTextAreaElement;
+    if (edit?.initialText) input.value = edit.initialText;
+
+    const applyStyle = (): void => {
+      const pt = Number(sizeSel.value) || 12;
+      input.style.fontSize = `${pt * this.scale}px`;
+      input.style.color = colorInput.value;
+    };
+    const autoSize = (): void => {
+      input.style.height = "auto";
+      input.style.height = `${input.scrollHeight}px`;
+    };
+    applyStyle();
+
+    const wrap = h("div", { class: "pdf-text-editor" }, bar, input);
+    wrap.style.left = `${u * this.scale}px`;
+    wrap.style.top = `${v * this.scale}px`;
+
+    wrap.addEventListener("pointerdown", (e) => e.stopPropagation());
+    sizeSel.addEventListener("change", () => { applyStyle(); autoSize(); input.focus(); });
+    colorInput.addEventListener("input", () => applyStyle());
+    colorInput.addEventListener("change", () => input.focus());
+    okBtn.addEventListener("click", () => void this.commitTextDraft());
+    cancelBtn.addEventListener("click", () => this.closeTextDraft());
+    input.addEventListener("input", autoSize);
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        void this.commitTextDraft();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        this.closeTextDraft();
+      }
+    });
+
+    p.wrap.append(wrap);
+    this.textDraft = { page: p, u, v, replaceIds: edit?.replaceIds ?? [], wrap, input, size: sizeSel, color: colorInput };
+    autoSize();
+    input.focus();
+    if (edit?.initialText) input.select();
+  }
+
+  private closeTextDraft(): void {
+    if (!this.textDraft) return;
+    this.textDraft.wrap.remove();
+    this.textDraft = null;
+  }
+
+  private async commitTextDraft(): Promise<void> {
+    const d = this.textDraft;
+    if (!d) return;
+    const text = d.input.value;
+    const size = Number(d.size.value) || 12;
+    const hex = d.color.value;
+    this.lastTextSize = size;
+    this.lastTextColor = hex;
+    this.closeTextDraft();
+    this.addTextMode = false;
+    this.updateCursors();
+    this.host.selectionChanged();
+
+    if (!text.trim()) {
+      if (d.replaceIds.length) {
+        await this.edit(d.page, () => api.pdfDeleteObjects(this.sessionId, d.page.geo.index, d.replaceIds), false);
+      }
+      return;
+    }
+
+    const r = parseInt(hex.slice(1, 3), 16) / 255;
+    const g = parseInt(hex.slice(3, 5), 16) / 255;
+    const b = parseInt(hex.slice(5, 7), 16) / 255;
+    await this.edit(
+      d.page,
+      () => api.pdfAddText(this.sessionId, d.page.geo.index, text, d.u, d.v, size, [r, g, b], d.replaceIds),
+      true,
+    );
   }
 
   // ---------- OCR ----------
@@ -742,6 +917,12 @@ export class PdfEditor implements DocumentView {
   setZoom(zoom: number): void {
     this.zoom = zoom;
     this.updateSizes();
+    if (this.textDraft) {
+      const d = this.textDraft;
+      d.wrap.style.left = `${d.u * this.scale}px`;
+      d.wrap.style.top = `${d.v * this.scale}px`;
+      d.input.style.fontSize = `${(Number(d.size.value) || 12) * this.scale}px`;
+    }
     clearTimeout(this.zoomTimer);
     // Dopo una pausa, le pagine visibili si ridisegnano alla nuova risoluzione.
     this.zoomTimer = window.setTimeout(() => { for (const p of this.pages) if (p.near) void this.load(p); }, 250);
@@ -789,6 +970,12 @@ export class PdfEditor implements DocumentView {
       case "pdfOcrPage": void this.runOcr([this.currentPage().geo.index]); return true;
       case "pdfOcrAll": void this.runOcr(this.pages.map((p) => p.geo.index)); return true;
       case "pdfOcrLang": void this.askOcrLang(); return true;
+      case "pdfAddText":
+        this.addTextMode = !this.addTextMode;
+        if (!this.addTextMode) this.closeTextDraft();
+        this.updateCursors();
+        this.host.selectionChanged();
+        return true;
       case "pdfExtractText":
         void api.pdfText(this.sessionId).then((pages) => this.host.extractText(pages)).catch((e) => toast(String(e)));
         return true;
@@ -813,6 +1000,7 @@ export class PdfEditor implements DocumentView {
       case "pdfShowHidden": return this.visible.hidden;
       case "pdfShowBoxes": return this.showBoxes;
       case "pdfGroupLines": return this.groupLines;
+      case "pdfAddText": return this.addTextMode;
       default: return undefined;
     }
   }
