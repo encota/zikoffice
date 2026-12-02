@@ -152,6 +152,27 @@
       },
       {
         "ext": [
+          "txt",
+          "text",
+          "log"
+        ],
+        "name": "Testo semplice",
+        "description": "File di testo semplice",
+        "role": "Editor",
+        "mimeType": "text/plain"
+      },
+      {
+        "ext": [
+          "html",
+          "htm"
+        ],
+        "name": "Documento HTML",
+        "description": "Pagina o documento HTML",
+        "role": "Editor",
+        "mimeType": "text/html"
+      },
+      {
+        "ext": [
           "pdf"
         ],
         "name": "Documento PDF",

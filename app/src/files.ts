@@ -11,12 +11,13 @@ const DOCX_FILTER = { name: "Documento di Word (.docx)", extensions: ["docx"] };
 const ODT_FILTER = { name: "Documento OpenDocument (.odt)", extensions: ["odt"] };
 const MD_FILTER = { name: "Documento Markdown (.md)", extensions: ["md"] };
 const TXT_FILTER = { name: "Testo semplice (.txt)", extensions: ["txt"] };
-const DOC_FILES = { name: "Documenti di testo e PDF", extensions: ["docx", "doc", "pages", "odt", "rtf", "pdf", "md", "markdown", "txt", "html", "htm"] };
+const PLAIN_TEXT_EXTS = ["txt", "text", "log", "ini", "cfg", "conf", "json", "xml", "yaml", "yml", "toml", "rst", "tex", "srt", "sub", "nfo"];
+const DOC_FILES = { name: "Documenti di testo e PDF", extensions: ["docx", "doc", "pages", "odt", "rtf", "pdf", "md", "markdown", "html", "htm", ...PLAIN_TEXT_EXTS] };
 const SLIDE_FILES = { name: "Presentazioni", extensions: ["pptx", "ppsx", "potx", "pptm", "ppt", "pps", "odp"] };
 const PPTX_FILTER = { name: "Presentazione di PowerPoint (.pptx)", extensions: ["pptx"] };
 const ALL_DOCS = {
   name: "Tutti i documenti e fogli supportati",
-  extensions: ["docx", "doc", "pages", "odt", "rtf", "pdf", "md", "markdown", "txt", "html", "htm", "xlsx", "xlsm", "xls", "xlsb", "numbers", "ods", "csv", "tsv", ...SLIDE_FILES.extensions],
+  extensions: ["docx", "doc", "pages", "odt", "rtf", "pdf", "md", "markdown", "html", "htm", ...PLAIN_TEXT_EXTS, "xlsx", "xlsm", "xls", "xlsb", "numbers", "ods", "csv", "tsv", ...SLIDE_FILES.extensions],
 };
 
 export interface RecentFile {
@@ -49,7 +50,9 @@ export function removeRecent(path: string): void {
   storeRecent(recentFiles().filter((f) => f.path !== path));
 }
 
-export const isDocPath = (path: string) => /\.(docx?|pages|odt|rtf|pdf|md|markdown|txt|html?)$/i.test(path);
+const PLAIN_TEXT_RE = new RegExp(`\\.(${PLAIN_TEXT_EXTS.join("|")})$`, "i");
+export const isPlainTextPath = (path: string) => PLAIN_TEXT_RE.test(path);
+export const isDocPath = (path: string) => /\.(docx?|pages|odt|rtf|pdf|md|markdown|html?)$/i.test(path) || isPlainTextPath(path);
 export const isLegacyDocPath = (path: string) => /\.doc$/i.test(path);
 export const isPdfPath = (path: string) => /\.pdf$/i.test(path);
 export const isSheetPath = (path: string) => /\.(xls[xmb]?|numbers|ods|csv|tsv)$/i.test(path);
@@ -58,7 +61,7 @@ export const isSlidesPath = (path: string) => /\.(pptx|ppsx|potx|pptm|ppt|pps|od
 export const isLegacySlidesPath = (path: string) => /\.(ppt|pps|odp)$/i.test(path);
 export const canSaveSlidesInPlace = (path: string) => /\.pptx$/i.test(path);
 export const isCsvPath = (path: string) => /\.(csv|tsv)$/i.test(path);
-export const canSaveDocInPlace = (path: string) => /\.(docx|odt|md|markdown|txt)$/i.test(path);
+export const canSaveDocInPlace = (path: string) => /\.(docx|odt|md|markdown)$/i.test(path) || isPlainTextPath(path);
 export const canSaveSheetInPlace = (path: string) => /\.(xlsx|ods|csv)$/i.test(path);
 
 export function fileName(path: string): string {
@@ -159,10 +162,12 @@ export async function pickPdfToSave(suggestedName: string): Promise<string | nul
   return /\.pdf$/i.test(picked) ? picked : `${picked}.pdf`;
 }
 
-/** Stampa in PDF il contenuto da stampa già montato nella pagina. */
-export async function exportPdf(path: string, width: number, height: number, margin: number): Promise<void> {
+export type PdfQuality = "high" | "medium" | "low";
+
+/** Stampa in PDF il contenuto da stampa già montato nella pagina e lo ottimizza. Restituisce i byte finali. */
+export async function exportPdf(path: string, width: number, height: number, margin: number, quality: PdfQuality = "medium"): Promise<number> {
   const { invoke } = await core();
-  await invoke("export_pdf", { path, width, height, margin });
+  return invoke<number>("export_pdf", { path, width, height, margin, quality });
 }
 
 /** Converte un vecchio .doc (Word 97-2003) in byte .docx tramite LibreOffice se disponibile. */

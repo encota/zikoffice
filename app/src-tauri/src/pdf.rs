@@ -3,7 +3,7 @@
 
 #[cfg(target_os = "linux")]
 #[tauri::command]
-pub async fn export_pdf(window: tauri::WebviewWindow, path: String, width: f64, height: f64, margin: f64) -> Result<(), String> {
+pub async fn export_pdf(window: tauri::WebviewWindow, path: String, width: f64, height: f64, margin: f64, quality: Option<String>) -> Result<u64, String> {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -46,23 +46,88 @@ pub async fn export_pdf(window: tauri::WebviewWindow, path: String, width: f64, 
         })
         .map_err(|e| e.to_string())?;
 
-    tauri::async_runtime::spawn_blocking(move || {
-        rx.recv_timeout(Duration::from_secs(120)).map_err(|_| "L'esportazione PDF non ha risposto".to_string())?
+    let path_opt = path.clone();
+    let qual = quality.unwrap_or_else(|| "medium".into());
+    tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+        rx.recv_timeout(Duration::from_secs(120)).map_err(|_| "L'esportazione PDF non ha risposto".to_string())??;
+        let p = std::path::Path::new(&path_opt);
+        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if size == 0 {
+            return Err("Il PDF non è stato creato".into());
+        }
+        optimize_pdf(p, &qual);
+        Ok(std::fs::metadata(p).map(|m| m.len()).unwrap_or(size))
     })
     .await
-    .map_err(|e| e.to_string())??;
-
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size == 0 {
-        return Err("Il PDF non è stato creato".into());
-    }
-    Ok(())
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
-pub async fn export_pdf(_path: String, _width: f64, _height: f64, _margin: f64) -> Result<(), String> {
+pub async fn export_pdf(_path: String, _width: f64, _height: f64, _margin: f64, _quality: Option<String>) -> Result<u64, String> {
     Err("Su questo sistema usa Stampa → Salva come PDF".into())
+}
+
+/// Riduce la dimensione del PDF appena stampato in base alla qualità scelta (`high`, `medium`, `low`).
+/// Scrive su un file temporaneo e sostituisce l'originale solo se il risultato è valido e più piccolo.
+pub fn optimize_pdf(path: &std::path::Path, quality: &str) {
+    let orig_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if orig_size == 0 {
+        return;
+    }
+    let tmp = path.with_extension("tmp.pdf");
+    let replace_if_smaller = |tmp: &std::path::Path| -> bool {
+        let new_size = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+        if new_size > 0 && new_size < orig_size && std::fs::rename(tmp, path).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(tmp);
+        false
+    };
+
+    // Per qualità media/leggera proviamo prima Ghostscript (ricampiona le immagini e comprime i font).
+    if matches!(quality, "medium" | "low") {
+        let preset = if quality == "low" { "/screen" } else { "/ebook" };
+        let ok = std::process::Command::new("gs")
+            .args([
+                "-sDEVICE=pdfwrite",
+                "-dCompatibilityLevel=1.4",
+                &format!("-dPDFSETTINGS={preset}"),
+                "-dNOPAUSE",
+                "-dQUIET",
+                "-dBATCH",
+            ])
+            .arg(format!("-sOutputFile={}", tmp.to_string_lossy()))
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && replace_if_smaller(&tmp) {
+            return;
+        }
+    }
+
+    // `mutool clean -gggg -z` (mupdf-tools) deduplica gli oggetti/font e comprime tutti i flussi senza perdita.
+    let ok = std::process::Command::new("mutool")
+        .arg("clean")
+        .arg("-gggg")
+        .arg("-z")
+        .arg(path)
+        .arg(&tmp)
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok && replace_if_smaller(&tmp) {
+        return;
+    }
+
+    // Ripiego interno con lopdf se né gs né mutool sono presenti.
+    if let Ok(mut doc) = lopdf::Document::load(path) {
+        doc.prune_objects();
+        doc.delete_zero_length_streams();
+        doc.compress();
+        if doc.save(&tmp).is_ok() {
+            let _ = replace_if_smaller(&tmp);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -77,4 +142,47 @@ fn url_from_path(path: &str) -> Result<String, String> {
         if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { out.push(b as char); } else { out.push_str(&format!("%{b:02X}")); }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::optimize_pdf;
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    #[test]
+    fn optimize_pdf_reduces_uncompressed_pdf_size() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let repeated = "BT /F1 12 Tf 72 720 Td (Riga di prova molto ripetitiva) Tj ET\n".repeat(200);
+        let stream_id = doc.add_object(Stream::new(dictionary! {}, repeated.into_bytes()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => stream_id,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let dir = std::env::temp_dir().join(format!("zikoffice_pdf_opt_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.pdf");
+        doc.save(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+
+        optimize_pdf(&path, "medium");
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after > 0 && after < before, "atteso PDF più piccolo: {after} < {before}");
+        assert!(Document::load(&path).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

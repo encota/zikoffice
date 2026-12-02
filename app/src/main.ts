@@ -1,7 +1,7 @@
 import { clear, h, toast } from "./dom";
 import { LANGS, lang, localeTag, setLang, shortcut, t, tr, type Lang } from "./i18n";
 import {
-  addRecent, baseName, canSaveDocInPlace, canSaveSheetInPlace, canSaveSlidesInPlace, isLegacySlidesPath, isSlidesPath, pickSlidesToSave, readLegacySlides, decryptOfficeFile, inTauri, isCsvPath, isDocPath, isLegacyDocPath, isPdfPath, isSheetPath,
+  addRecent, baseName, canSaveDocInPlace, canSaveSheetInPlace, canSaveSlidesInPlace, isLegacySlidesPath, isPlainTextPath, isSlidesPath, pickSlidesToSave, readLegacySlides, decryptOfficeFile, inTauri, isCsvPath, isDocPath, isLegacyDocPath, isPdfPath, isSheetPath,
   listHistory, mergePdfFiles, pickDocumentToSave, pickPdfsToMerge, pickSinglePdf, pickWorkbookToOpen, pickWorkbookToSave,
   exportPdf, pickPdfToSave, readBinary, readHistoryVersion, readLegacyDoc, readWorkbook, readXlsxExtras, saveHistorySnapshot, splitPdfFile, writeBinary,
   recentFiles, removeRecent, startupFiles, writeWorkbook,
@@ -287,21 +287,21 @@ class App implements RibbonHost {
       if (missing) toast(missing === 1 ? t("Un'immagine non è stata trovata: il riferimento resta nel file") : t("{0} immagini non sono state trovate: il riferimento resta nel file", missing));
       return doc;
     }
+    if (isPlainTextPath(path)) return importPlainText(bytes);
     switch (ext) {
       case "docx": return importDocx(bytes);
       case "odt": return importOdt(bytes);
       case "pages": return importIworkDocument(bytes);
       case "rtf": return importRtf(bytes);
       case "html": case "htm": return importHtml(bytes);
-      case "txt": return importPlainText(bytes);
-      default: return importDocx(bytes);
+      default: return importPlainText(bytes);
     }
   }
 
   private exportDocumentByPath(path: string, ed: DocEditor): Uint8Array {
     const ext = path.split(".").pop()?.toLowerCase() ?? "";
     if (ext === "odt") return exportOdt(ed.doc);
-    if (ext === "txt") return exportPlainText(ed.doc);
+    if (isPlainTextPath(path)) return exportPlainText(ed.doc);
     const pages = new Map(ed.layout.headings.map((h) => [h.pid, h.page]));
     return exportDocx(ed.doc, pages);
   }
@@ -309,13 +309,25 @@ class App implements RibbonHost {
   async openPath(path: string): Promise<void> {
     const already = this.files.find((f) => f.path === path);
     if (already) { this.activate(already); return; }
-    if (!isSheetPath(path) && !isDocPath(path) && !isSlidesPath(path)) {
-      await alertError("Formato non supportato", "ZikOffice apre documenti (.docx, .pages, .odt, .rtf, .md, .txt, .html), fogli di calcolo (.xlsx, .xlsm, .xls, .xlsb, .numbers, .ods, .csv, .tsv) e presentazioni (.pptx, .ppt, .odp).");
-      return;
+    const known = isSheetPath(path) || isDocPath(path) || isSlidesPath(path);
+    let preloaded: Uint8Array | null = null;
+    if (!known) {
+      try {
+        const bytes = await readBinary(path);
+        const sample = bytes.subarray(0, 8192);
+        if (sample.includes(0)) {
+          await alertError("Formato non supportato", "ZikOffice apre documenti (.docx, .pages, .odt, .rtf, .md, .txt, .html e altri file di testo), fogli di calcolo (.xlsx, .xlsm, .xls, .xlsb, .numbers, .ods, .csv, .tsv) e presentazioni (.pptx, .ppt, .odp).");
+          return;
+        }
+        preloaded = bytes;
+      } catch (err) {
+        await alertError("Impossibile aprire il file", String(err).replace(/^Error:\s*/, ""));
+        return;
+      }
     }
     toast(t("Apertura di {0}…", baseName(path)));
     try {
-      const kind: DocKind = isPdfPath(path) ? "pdf" : isDocPath(path) ? "doc" : isSlidesPath(path) ? "slides" : "sheet";
+      const kind: DocKind = isPdfPath(path) ? "pdf" : (isDocPath(path) || preloaded !== null) ? "doc" : isSlidesPath(path) ? "slides" : "sheet";
       // Se è aperto solo un documento nuovo e mai toccato, lo sostituiamo (come fanno Word ed Excel).
       const blank = this.files.length === 1 && !this.files[0].path && !this.files[0].view.dirty ? this.files[0] : null;
       if (kind === "pdf") {
@@ -346,7 +358,7 @@ class App implements RibbonHost {
           bytes = await readLegacyDoc(path);
           doc = importDocx(bytes);
         } else {
-          bytes = await readBinary(path);
+          bytes = preloaded ?? await readBinary(path);
           // File .docx protetto da password (contenitore OLE2)
           if (/\.docx$/i.test(path) && bytes.length >= 4 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
             const pw = await promptDialog("Documento protetto da password", t("Inserisci la password per aprire «{0}»:", baseName(path)));
@@ -540,14 +552,24 @@ class App implements RibbonHost {
   private async exportPdf(file: OpenFile, sheetOpts?: SheetPrintOptions): Promise<void> {
     if (file.view instanceof PdfEditor) { await this.save(file, true); return; }
     if (!inTauri) { toast("Usa Stampa e scegli «Salva come PDF»"); await this.print(file, sheetOpts); return; }
+    const quality = await choose("Qualità esportazione PDF", "Scegli il compromesso tra qualità e dimensione del file:", [
+      { id: "medium", label: "Media (consigliata)", primary: true },
+      { id: "low", label: "Leggera (file piccolo)" },
+      { id: "high", label: "Alta (stampa)" },
+      { id: "cancel", label: "Annulla" },
+    ]);
+    if (!quality || quality === "cancel") return;
     const path = await pickPdfToSave(file.name);
     if (!path) return;
     const { html, page, margin } = this.printable(file, sheetOpts);
     const unmount = mountPrint(html, page, margin);
     toast("Esportazione in PDF…");
     try {
-      await exportPdf(path, page.width, page.height, margin);
-      toast(t("PDF salvato: {0}.pdf", baseName(path)));
+      const sizeBytes = await exportPdf(path, page.width, page.height, margin, quality as "high" | "medium" | "low");
+      const sizeText = sizeBytes >= 1024 * 1024
+        ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.max(1, Math.round(sizeBytes / 1024))} KB`;
+      toast(t("PDF salvato: {0}.pdf ({1})", baseName(path), sizeText));
     } catch (e) {
       unmount();
       const answer = await choose("Esportazione PDF non riuscita", t("{0}\n\nPuoi usare Stampa e scegliere «Stampa su file» (PDF).", e), [
